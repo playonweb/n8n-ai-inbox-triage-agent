@@ -1,0 +1,241 @@
+{
+  "name": "AI Inbox & Support Triage Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 1. Trigger & Thread Hygiene\nReceives incoming emails via Webhook (or swap in Gmail Trigger), strips quoted replies and email signatures, and extracts sender metadata.",
+        "height": 340,
+        "width": 520,
+        "color": 4
+      },
+      "id": "triage-sticky-1",
+      "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 2. AI Intent Classification & Draft\nClassifies intent (`sales | support | billing | spam`), scores urgency, extracts entities, and generates a human-in-the-loop draft reply.",
+        "height": 340,
+        "width": 500,
+        "color": 5
+      },
+      "id": "triage-sticky-2",
+      "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [720, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Routing, Logging & Escalation\nLogs every ticket to Postgres, routes by intent via Switch, drafts replies for human review, and escalates urgent billing/support tickets to Slack.",
+        "height": 460,
+        "width": 680,
+        "color": 6
+      },
+      "id": "triage-sticky-3",
+      "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1260, 60]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "inbox-triage",
+        "responseMode": "onReceived",
+        "responseData": "allEntries",
+        "options": {}
+      },
+      "id": "triage-webhook",
+      "name": "Webhook: Incoming Email",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 260],
+      "webhookId": "inbox-triage-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().map((item) => {\n  const payload = item.json.body ?? item.json;\n  const rawBody = String(payload.body || payload.text || '').trim();\n\n  // Remove quoted reply blocks and common mobile/desktop signatures\n  const cleaned = rawBody\n    .split(/\\n(?:On .+ wrote:|--\\s*$|Sent from my (?:iPhone|Android))/im)[0]\n    .replace(/^>.*$/gm, '')\n    .replace(/\\r\\n/g, '\\n')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim()\n    .slice(0, 4000);\n\n  const from = String(payload.from || '').trim();\n  const emailMatch = from.match(/[\\w.+-]+@[\\w-]+\\.[\\w.-]+/);\n\n  return {\n    json: {\n      message_id: String(payload.message_id || `msg_${Date.now()}`),\n      thread_id: String(payload.thread_id || payload.message_id || `thr_${Date.now()}`),\n      sender_raw: from,\n      sender_email: emailMatch ? emailMatch[0].toLowerCase() : from.toLowerCase(),\n      subject: String(payload.subject || '(No Subject)').trim(),\n      cleaned_body: cleaned,\n      has_attachment: Boolean(payload.has_attachment || (Array.isArray(payload.attachments) && payload.attachments.length > 0)),\n      received_at: payload.received_at || new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "triage-clean",
+      "name": "Clean Thread & Signatures",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'gpt-4o-mini',\n  temperature: 0.1,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You are a customer operations triage agent. Classify the email into strict JSON with keys: intent (\"sales\"|\"support\"|\"billing\"|\"spam\"), urgency (\"low\"|\"medium\"|\"high\"), confidence (0-1 number), summary (max 25 words), extracted_entities (object with optional invoice_id, order_id, company), draft_reply (polite, concise reply ready for human approval; empty string if spam).'\n    },\n    {\n      role: 'user',\n      content: `From: ${$json.sender_email}\\nSubject: ${$json.subject}\\nHas Attachment: ${$json.has_attachment}\\nBody:\\n${$json.cleaned_body}`\n    }\n  ]\n}) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "triage-openai",
+      "name": "OpenAI: Classify & Draft",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [780, 260],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "parameters": {
+        "jsCode": "const email = $('Clean Thread & Signatures').item.json;\nconst raw = $json.choices?.[0]?.message?.content || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(raw);\n} catch {\n  parsed = {\n    intent: 'support',\n    urgency: 'medium',\n    confidence: 0.4,\n    summary: 'Fallback classification (manual review required)',\n    extracted_entities: {},\n    draft_reply: 'Thanks for reaching out. A team member is reviewing your message and will follow up shortly.'\n  };\n}\n\nconst allowedIntents = new Set(['sales', 'support', 'billing', 'spam']);\nconst intent = allowedIntents.has(parsed.intent) ? parsed.intent : 'support';\n\nreturn {\n  json: {\n    ...email,\n    intent,\n    urgency: ['low', 'medium', 'high'].includes(parsed.urgency) ? parsed.urgency : 'medium',\n    confidence: Number(parsed.confidence ?? 0.5),\n    summary: String(parsed.summary || '').trim(),\n    extracted_entities: parsed.extracted_entities || {},\n    draft_reply: String(parsed.draft_reply || '').trim()\n  }\n};"
+      },
+      "id": "triage-parse",
+      "name": "Validate Classification JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1000, 260]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO triaged_emails (message_id, thread_id, sender_email, subject, intent, urgency, confidence, summary, extracted_entities, draft_reply, status, received_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)\nON CONFLICT (message_id) DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ [$json.message_id, $json.thread_id, $json.sender_email, $json.subject, $json.intent, $json.urgency, $json.confidence, $json.summary, JSON.stringify($json.extracted_entities), $json.draft_reply, $json.intent === 'spam' ? 'archived' : 'awaiting_review', $json.received_at] }}"
+        }
+      },
+      "id": "triage-pg-log",
+      "name": "Postgres: Log Ticket",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1320, 180]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [{ "leftValue": "={{ $json.intent }}", "rightValue": "sales", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Sales"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [{ "leftValue": "={{ $json.intent }}", "rightValue": "billing", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Billing"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [{ "leftValue": "={{ $json.intent }}", "rightValue": "support", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Support"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "triage-switch",
+      "name": "Route by Intent",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1320, 350]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_SALES_WEBHOOK_URL || $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `💼 Sales Inquiry (${$json.urgency})\\nFrom: ${$json.sender_email}\\nSubject: ${$json.subject}\\nSummary: ${$json.summary}\\nDraft Reply: ${$json.draft_reply}` }) }}",
+        "options": {}
+      },
+      "id": "triage-slack-sales",
+      "name": "Slack: #sales-inbound",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1660, 140],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_BILLING_WEBHOOK_URL || $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `💳 Billing Ticket (${$json.urgency})\\nFrom: ${$json.sender_email}\\nSubject: ${$json.subject}\\nEntities: ${JSON.stringify($json.extracted_entities)}\\nDraft Reply: ${$json.draft_reply}` }) }}",
+        "options": {}
+      },
+      "id": "triage-slack-billing",
+      "name": "Slack: #billing-ops",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1660, 290],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_SUPPORT_WEBHOOK_URL || $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `🛠️ Support Ticket (${$json.urgency})\\nFrom: ${$json.sender_email}\\nSubject: ${$json.subject}\\nSummary: ${$json.summary}\\nDraft Reply Ready for Review` }) }}",
+        "options": {}
+      },
+      "id": "triage-slack-support",
+      "name": "Slack: #support-triage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1660, 440],
+      "continueOnFail": true
+    }
+  ],
+  "connections": {
+    "Webhook: Incoming Email": {
+      "main": [[{ "node": "Clean Thread & Signatures", "type": "main", "index": 0 }]]
+    },
+    "Clean Thread & Signatures": {
+      "main": [[{ "node": "OpenAI: Classify & Draft", "type": "main", "index": 0 }]]
+    },
+    "OpenAI: Classify & Draft": {
+      "main": [[{ "node": "Validate Classification JSON", "type": "main", "index": 0 }]]
+    },
+    "Validate Classification JSON": {
+      "main": [
+        [
+          { "node": "Postgres: Log Ticket", "type": "main", "index": 0 },
+          { "node": "Route by Intent", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Route by Intent": {
+      "main": [
+        [{ "node": "Slack: #sales-inbound", "type": "main", "index": 0 }],
+        [{ "node": "Slack: #billing-ops", "type": "main", "index": 0 }],
+        [{ "node": "Slack: #support-triage", "type": "main", "index": 0 }],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    { "name": "inbox-triage" },
+    { "name": "ai-agent" },
+    { "name": "support-automation" }
+  ]
+}
